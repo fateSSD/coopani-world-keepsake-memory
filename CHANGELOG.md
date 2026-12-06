@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.2 - 2026-12-06
+
+- Adapted panel dark mode (`web/panel-0.1.2.{js,css}`): switched `.km-btn-warm` text color from hardcoded `#ffffff` to `var(--on-accent, #ffffff)` and bumped versioned asset paths to refresh the immutable browser cache.
+
 ## 0.1.1 - 2026-12-06
 
 - Hardened privacy guard & zero-leak embedding: `vectorForText` and `memory_remember` check `checkPrivacyGuard` before any outbound Embedding HTTP call; refined `P02_OPENAI_SK_KEY` so bare `sk-proj-` / `sk-ant-` mentions do not false-positive; stripped `[console|PIN:...]` markers across event ingestion, FTS5, and redaction previews.

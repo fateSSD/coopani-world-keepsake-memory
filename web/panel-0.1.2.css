@@ -151,7 +151,7 @@
 .km-btn-warm {
   background: var(--danger, #c86d51);
   border-color: var(--danger, #c86d51);
-  color: #ffffff;
+  color: var(--on-accent, #ffffff);
 }
 
 .km-tag {

@@ -38,14 +38,14 @@ async function copyText(text, doc, container) {
 function buildDiagnostics(snap) {
   const st = snap?.stats || {};
   return [
-    `coopani-world-keepsake-memory v${snap?.version || '0.1.1'}`,
+    `coopani-world-keepsake-memory v${snap?.version || '0.1.2'}`,
     `fts=${Boolean(st.ftsAvailable)} active=${st.totalActive ?? 0} links=${st.linksCount ?? 0}`,
     `openCommits=${st.openCommitments ?? 0} pendingAudits=${st.pendingAudits ?? 0} coldArchived=${st.coldArchivedCount ?? 0}`,
   ].join('\n');
 }
 
 function buildSuggestionTemplate(snap, isZh) {
-  const ver = snap?.version || '0.1.1';
+  const ver = snap?.version || '0.1.2';
   if (isZh) {
     return [
       `【建议/反馈】拾光手账（coopani-world-keepsake-memory）v${ver}`,
