@@ -1,0 +1,18 @@
+# Changelog
+
+## 0.1.1 - 2026-12-06
+
+- Hardened privacy guard & zero-leak embedding: `vectorForText` and `memory_remember` check `checkPrivacyGuard` before any outbound Embedding HTTP call; refined `P02_OPENAI_SK_KEY` so bare `sk-proj-` / `sk-ant-` mentions do not false-positive; stripped `[console|PIN:...]` markers across event ingestion, FTS5, and redaction previews.
+- Fixed real-world adapter paths & schemas: added `botDir/config.json` `worlds.life.diaryDir` and `worlds.music.memoryDir` discovery, `town:` diary frontmatter support, `music-likes.jsonl` latest-`ts` `verdict === 'like'` + `why` parsing, `listening/*.jsonl` `rec.ms` priority, `agent-bridge` `lstatSync` + `mtimeMs` ordering, anchored `duo` `### ` heading regex, and multiline `[回执]` + `music.handoff` filtering in `extractHandoffEssence`.
+- Fixed CJK search & hybrid vector recall: prioritized multi-character tokens over unigrams in `buildSearchTokens`, deferred `.slice(0, 24)` until after filtering in `hybridRecall`, added `local-int8-128` compatibility scoring alongside external embeddings, and added `ensureSchemaMigrations()` for `cold_archived` / `last_reminded_at_ms` upgrades.
+- Hardened event bus & inbox ingestion: bounded 256 KB chunk reading, symlink checks, per-file `try/catch`, daily source caps, `RESERVED_BUILTIN_WORLDS` bypass fix (`dialogue.jsonl`), `ev:${run}:${cursor}:${sha1}` uniqueness, generation-gated `recall_piggyback` with timestamp stripping & 10m TTL, `handoff` self-echo exclusion, `withdrawPending` on expiry/`stop()`, `Dreamer` external shadowing fix, and WebUI asset cache-busting (`web/panel-0.1.1.{js,css}`).
+
+## 0.1.0 - 2026-12-06
+
+- Initial implementation of `coopani-world-keepsake-memory` (拾光手账, `kind: "world"`, `api: 6`) covering M1–M3:
+  - Six-table `node:sqlite` (`WAL` + `FTS5` + Int8 vectors) storage with pure-JS Bigram fallback and zero host patches or workspace writes.
+  - 13 privacy guard rules blocking secrets, keys, credentials, and sensitive IDs.
+  - Read-only ingestion adapters for `life`, `journey` (without touching `state.json`), `music`, `pz`, `hearthstone`, `agent-bridge` (`trust_tier=external`), `workspace/handoffs/`, and `duo` diaries.
+  - Added universal `host.store` (`EventStoreReader`) incremental ingestion with external-source trust tiering (`parlor`, `qq`, `x`, etc.), noise filtering, per-source daily cap, user main dialogue capture, and open `<dataDir>/keepsake-inbox/*.jsonl` protocol.
+  - Hybrid RRF retrieval (FTS5 + Int8 cosine + 1-hop Zettelkasten links), ACT-R/Ebbinghaus forgetting with anchor/commitment exemptions, 15-min quiet-gated commitment scheduler, and nightly Dreamer consolidation with bi-temporal invalidation & read-only `PARTNER.md` sync proposals.
+  - Reed-paper four-view WebUI (`web/panel-0.1.0.js` + `web/panel-0.1.0.css`).

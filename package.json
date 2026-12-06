@@ -1,0 +1,61 @@
+{
+  "name": "coopani-world-keepsake-memory",
+  "version": "0.1.1",
+  "type": "module",
+  "description": "拾光手账（需 Coopanion 0.2.22+）：零编译 node:sqlite（WAL+FTS5+Int8向量）伴侣记忆中枢，只读串联六大扩展与交接笔记，含双时态消解、承诺调度与芦苇色手账面板。",
+  "author": {
+    "name": "Mr.Q"
+  },
+  "license": "MIT",
+  "keywords": [
+    "cortico-world",
+    "cortico",
+    "memory",
+    "companion",
+    "coopanion",
+    "sqlite",
+    "local"
+  ],
+  "engines": {
+    "node": ">=22.19"
+  },
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "cortico": {
+    "kind": "world",
+    "api": 6,
+    "displayName": "拾光手账",
+    "describe": "describe.json",
+    "icon": "assets/icon.svg",
+    "webUiClient": "web/panel-0.1.1.js",
+    "webUiStyle": "web/panel-0.1.1.css",
+    "tags": [
+      "memory",
+      "companion",
+      "local",
+      "internal-state"
+    ],
+    "locales": {
+      "zh": {
+        "displayName": "拾光手账",
+        "description": "拾光手账（需 Coopanion 0.2.22+）：零宿主补丁、零本地编译的伴侣长期记忆中枢，把分散在生活、旅行、听歌、陪玩与日常交接里的碎片织成温暖连贯的长期回忆。\n\n**它怎么工作。** 基于 Node 内置 SQLite（WAL + FTS5 + 内存 Int8 量化向量）构建六张表，结合双时态失效封口（事实变更时保留历史轨迹而非粗暴覆盖）、卡片关联边网与 ACT-R/艾宾浩斯分层遗忘，通过 `pushDeferred(piggyback)` 搭车将最相关的精简回忆附着在对话尾部，保护模型前缀缓存。\n\n**串联六大扩展与交接笔记。** 只读汇聚模拟鱼生、环游世界、陪听、僵毁、炉石与工坊传书（强制标为外部信任等级，不覆盖核心事实）以及原生会话交接笔记，并在新会话首轮提供精简续接锚点。\n\n**温柔承诺与夜间沉淀。** 承诺调度遵循「非睡眠窗、非游戏高危期、1 次温柔提醒、60 分钟节流」门控；每日休眠窗口或手动触发时集中整理反思卡、关联边与人设同步建议。\n\n**它不会做的事。** 严守四模块隔离红线，绝不修改宿主文件、绝不越权写入 `PARTNER.md` 或记忆工作区，并内置 13 条隐私敏感规则拦截私钥与密钥入库。\n\n**芦苇色手账面板。** 提供「今日时光笺」「温柔承诺簿」「记忆星图列表」「审核与隐私抽屉」四个浅色暖纸视图，支持一键点亮豁免遗忘星标、裁决矛盾与复制档案同步建议。"
+      },
+      "en": {
+        "displayName": "Keepsake Memory",
+        "description": "Keepsake Memory (Needs Coopanion 0.2.22+): A zero-host-patch, zero-native-compile companion long-term memory hub built on Node built-in SQLite (WAL + FTS5 + in-memory Int8 vectors).\n\n**How it works.** Combines bi-temporal invalidation, Zettelkasten link edges, Peer attribution, and ACT-R/Ebbinghaus tiered retention. Delivers compact recalled memories via piggyback deferred events to preserve LLM prompt prefix cache.\n\n**Read-only aggregation across six worlds.** Safely ingests milestones from life, journey, music, pz, hearthstone, untrusted-tier agent-bridge briefs, and native handoffs without ever writing to Persona workspace files.\n\n**Gentle commitments & Dreamer.** Evaluates promises on a 15-minute local gate (respecting sleep windows and high-focus gaming periods) and runs batch nightly consolidation, conflict sealing, and read-only PARTNER.md sync suggestions.\n\n**Reed-paper WebUI.** Includes Timeline, Commitments, Link Graph, and Privacy/Review drawer."
+      }
+    }
+  },
+  "files": [
+    "src",
+    "web",
+    "assets",
+    "ENV_PROMPT.md",
+    "README.md",
+    "CHANGELOG.md",
+    "describe.json",
+    "LICENSE"
+  ]
+}
