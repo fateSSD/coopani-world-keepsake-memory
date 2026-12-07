@@ -16,6 +16,23 @@ export { evaluateCommitments, type CommitmentGateResult } from './commitments.ts
 export { runDreamerConsolidation, type DreamerOutcome } from './dreamer.ts';
 export { buildSearchTokens, cosineInt8, embedText, embedTextLocally, LOCAL_VECTOR_DIM, quantizeInt8 } from './vector.ts';
 export {
+  formatExportMarkdown,
+  KEEPSAKE_EXPORT_FORMAT,
+  KEEPSAKE_EXPORT_SCHEMA_VERSION,
+  MAX_IMPORT_BYTES,
+  MAX_IMPORT_COMMITMENTS,
+  MAX_IMPORT_LINKS,
+  MAX_IMPORT_MEMORIES,
+  parseImportPayload,
+  type ImportCommitmentCandidate,
+  type ImportLinkCandidate,
+  type ImportMemoriesResult,
+  type ImportMemoryCandidate,
+  type KeepsakeExportBundle,
+  type KeepsakeExportLink,
+  type ParsedImportPayload,
+} from './transfer.ts';
+export {
   localDateKey,
   localIso,
   type AuditIssueType,

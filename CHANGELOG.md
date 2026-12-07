@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.3 - 2026-12-07
+
+- Added zero-token-overhead memory export & incremental import across WebUI (`exportMemories` / `importMemories`, `src/transfer.ts`, `web/panel-0.1.3.{js,css}`): supports full `keepsake-json` backup (memories + links + commitments + pins/bitemporal/cold-archive metadata), readable Markdown export, dry-run preview, auto-detection of JSON arrays / JSONL / Markdown / plain-text lists, strict 13-rule pre-truncation privacy guard, idempotent deduplication, and full dark-mode variable styling.
+
 ## 0.1.2 - 2026-12-06
 
 - Adapted panel dark mode (`web/panel-0.1.2.{js,css}`): switched `.km-btn-warm` text color from hardcoded `#ffffff` to `var(--on-accent, #ffffff)` and bumped versioned asset paths to refresh the immutable browser cache.

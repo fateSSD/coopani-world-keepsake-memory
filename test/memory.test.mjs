@@ -11,16 +11,20 @@ import KEEPSAKE_DEF, {
   computeRetention,
   evaluateCommitments,
   formatBudgetedRecall,
+  formatExportMarkdown,
   ingestConnectedWorlds,
   ingestFromEventStore,
   ingestOpenJsonlInbox,
   KEEPSAKE_DEFAULTS,
   KEEPSAKE_DESCRIBE,
+  KEEPSAKE_EXPORT_FORMAT,
   KEEPSAKE_WORLD_ID,
   keepsakeConfigGroups,
   KeepsakeDb,
   KeepsakeWorld,
   localIso,
+  MAX_IMPORT_BYTES,
+  parseImportPayload,
   PRIVACY_RULES,
   runDreamerConsolidation,
 } from '../src/index.ts';
@@ -982,6 +986,252 @@ test('keepsake 0.1.1 regressions: privacy pre-check, CJK search, schema migratio
       await world?.stop();
     } finally {
       sb.cleanup();
+    }
+  }
+});
+
+test('memory export & incremental import: JSON/Markdown roundtrip, dryRun, idempotency, privacy guard, and WebUI RPC', async () => {
+  const sbSrc = makeSandbox();
+  const sbDst = makeSandbox();
+  let worldDst = null;
+  try {
+    const dbSrc = new KeepsakeDb(join(sbSrc.dataDir, 'src.sqlite'));
+    const baseMs = Date.now() - 100_000;
+
+    // Seed diverse records in source DB: active pinned anchor, superseded fact + newer fact, cold archived item, rejected item, links, commitments, and a secret audit
+    const mAnchor = dbSrc.insertMemory({
+      kind: 'anchor',
+      sourceWorld: 'journey',
+      trustTier: 'self',
+      summary: '在泉州西街看开元寺双塔日落',
+      rawQuote: '晚霞把东西塔染成金色。',
+      tags: ['泉州', '开元寺'],
+      importance: 9,
+      isPinned: true,
+      recordedAtMs: baseMs,
+      sourceKey: 'exp-anchor-1',
+    }).item;
+    const mOldFact = dbSrc.insertMemory({
+      kind: 'fact',
+      sourceWorld: 'dialogue',
+      trustTier: 'user',
+      summary: '常驻城市：厦门',
+      recordedAtMs: baseMs + 1000,
+      sourceKey: 'exp-fact-old',
+    }).item;
+    const mNewFact = dbSrc.insertMemory({
+      kind: 'fact',
+      sourceWorld: 'dialogue',
+      trustTier: 'user',
+      summary: '常驻城市：成都',
+      recordedAtMs: baseMs + 2000,
+      sourceKey: 'exp-fact-new',
+    }).item;
+    dbSrc.supersedeBatchWithLinks(mNewFact.id, [mOldFact.id], baseMs + 2500);
+    dbSrc.addLink(mAnchor.id, mNewFact.id, 'co_occurred', 0.9, baseMs + 3000);
+
+    const mCold = dbSrc.insertMemory({
+      kind: 'episodic',
+      sourceWorld: 'life',
+      summary: '去年冬天煮过一次苹果肉桂茶',
+      recordedAtMs: baseMs + 3500,
+      sourceKey: 'exp-cold-1',
+    }).item;
+    dbSrc.markColdArchived(mCold.id);
+
+    const mRej = dbSrc.insertMemory({
+      kind: 'fact',
+      sourceWorld: 'parlor',
+      trustTier: 'external',
+      summary: '被驳回的谣言条目',
+      reviewStatus: 'rejected',
+      recordedAtMs: baseMs + 4000,
+      sourceKey: 'exp-rejected-1',
+    }).item;
+    dbSrc.addLink(mAnchor.id, mRej.id, 'co_occurred', 0.5, baseMs + 4100);
+
+    dbSrc.addCommitment({
+      title: '周末一起整理泉州明信片',
+      dueMs: baseMs + 86_400_000,
+      promiseMaker: 'mutual',
+      sourceMemoryId: mAnchor.id,
+      nowMs: baseMs + 4500,
+    });
+    const cFulfilled = dbSrc.addCommitment({
+      title: '买回肉桂粉',
+      dueMs: baseMs + 40_000_000,
+      promiseMaker: 'pet',
+      nowMs: baseMs + 4600,
+    });
+    dbSrc.updateCommitmentStatus(cFulfilled.id, 'fulfilled');
+
+    // Verify exportRecords with includeHistory=true vs false
+    const fullExport = dbSrc.exportRecords({ includeHistory: true });
+    assert.equal(fullExport.memories.some((m) => m.id === mRej.id), false, 'rejected memories must never be exported');
+    assert.equal(fullExport.memories.length, 4, 'should export active + superseded + coldArchived memories');
+    assert.equal(fullExport.links.length, 2, 'dangling link to rejected memory must be filtered out');
+    assert.equal(fullExport.commitments.length, 2);
+
+    const activeExport = dbSrc.exportRecords({ includeHistory: false });
+    assert.equal(activeExport.memories.length, 2, 'includeHistory=false excludes superseded and coldArchived');
+    assert.equal(activeExport.commitments.length, 1, 'includeHistory=false exports only open/reminded commitments');
+
+    const bundleJson = JSON.stringify({
+      format: KEEPSAKE_EXPORT_FORMAT,
+      schemaVersion: 1,
+      exportedAtUtc: new Date().toISOString(),
+      exportedAtLocal: localIso(),
+      exporterVersion: '0.1.3',
+      botName: 'Chloé',
+      includeHistory: true,
+      counts: {
+        memories: fullExport.memories.length,
+        links: fullExport.links.length,
+        commitments: fullExport.commitments.length,
+      },
+      ...fullExport,
+    });
+
+    // Verify Markdown export & re-import roundtrip skips commitments/links headings
+    const mdText = formatExportMarkdown(JSON.parse(bundleJson));
+    assert.ok(mdText.includes('# 拾光手账记忆导出（Chloé）'));
+    assert.ok(mdText.includes('## 温柔承诺（2 条）'));
+    assert.ok(mdText.includes('## 关联边（2 条）'));
+    const parsedMd = parseImportPayload(mdText);
+    assert.equal(parsedMd.detectedFormat, 'markdown');
+    assert.equal(parsedMd.memories.length, 4, 'Keepsake Markdown import must parse only memories section');
+    assert.equal(parsedMd.memories.find((m) => m.summary.includes('泉州西街'))?.isPinned, true);
+    assert.equal(parsedMd.memories.find((m) => m.summary.includes('泉州西街'))?.rawQuote, '晚霞把东西塔染成金色。');
+    assert.deepEqual(parsedMd.memories.find((m) => m.summary.includes('泉州西街'))?.tags, ['泉州', '开元寺']);
+
+    dbSrc.close();
+
+    // 2. Import into destination DB via KeepsakeWorld WebUI RPC (dryRun -> real import -> idempotent repeat)
+    worldDst = new KeepsakeWorld({
+      cfg: { ...KEEPSAKE_DEFAULTS(), enabled: true, aggregateWorlds: false },
+      dataDir: sbDst.dataDir,
+      botDir: sbDst.botDir,
+      packageDir: PKG_ROOT,
+      repoRoot: PKG_ROOT,
+      botName: 'Chloé',
+      tickMs: 60_000,
+    });
+    const hostDst = {
+      log: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
+      store: { latestCursor: () => 0, range: () => [], get: () => undefined, around: () => [], grep: () => [] },
+      isHidden: () => false,
+      pushEvent: async () => ({ cursor: 1, contextDelivery: 'normal' }),
+      pushDeferred: () => {},
+      withdrawPending: async () => true,
+    };
+    await worldDst.start(hostDst);
+
+    // dryRun must NOT write anything
+    const dryRes = await worldDst.webUi('zh').invoke('main', 'importMemories', [{ content: bundleJson, dryRun: true }]);
+    assert.equal(dryRes.result.dryRun, true);
+    assert.equal(dryRes.result.memoriesInserted, 4);
+    assert.equal(dryRes.result.linksInserted, 2);
+    assert.equal(dryRes.result.commitmentsInserted, 2);
+    const snapBefore = await worldDst.webUi('zh').invoke('main', 'snapshot', []);
+    assert.equal(snapBefore.stats.totalActive, 0, 'dryRun must leave DB empty');
+
+    // Real import commits memories, links, commitments, and refreshes vecCache + FTS5
+    const commitRes = await worldDst.webUi('zh').invoke('main', 'importMemories', [{ content: bundleJson, dryRun: false }]);
+    assert.equal(commitRes.result.dryRun, false);
+    assert.equal(commitRes.result.memoriesInserted, 4);
+    assert.equal(commitRes.result.linksInserted, 2);
+    assert.equal(commitRes.result.commitmentsInserted, 2);
+    assert.equal(commitRes.snapshot.stats.totalActive, 3, 'mAnchor + mNewFact + mCold (reviewStatus=active)');
+    assert.equal(commitRes.snapshot.stats.linksCount, 2, 'total memory_links rows imported');
+    assert.equal(commitRes.snapshot.links.length, 1, 'listLinks filters only active<->active links');
+    assert.equal(commitRes.snapshot.stats.coldArchivedCount, 1);
+    assert.equal(commitRes.snapshot.stats.openCommitments, 1);
+
+    // Verify immediate recallability via FTS5 + Int8 vector cache
+    const recallRes = await worldDst.webUi('zh').invoke('main', 'recall', ['泉州开元寺双塔']);
+    assert.ok(recallRes.items.some((r) => r.item.summary.includes('泉州西街') && r.item.isPinned));
+
+    // Verify commitment sourceMemoryId was remapped to new destination memory ID (not dangling old ID)
+    const dstAnchor = commitRes.snapshot.timeline.find((m) => m.summary.includes('泉州西街'));
+    const dstCommit = commitRes.snapshot.commitments.find((c) => c.title.includes('泉州明信片'));
+    assert.ok(dstAnchor && dstCommit);
+    assert.equal(dstCommit.sourceMemoryId, dstAnchor.id);
+    assert.notEqual(dstAnchor.id, mAnchor.id, 'destination memory gets fresh unique ID');
+
+    // Verify idempotent re-import skips all duplicates
+    const dupRes = await worldDst.webUi('zh').invoke('main', 'importMemories', [{ content: bundleJson, dryRun: false }]);
+    assert.equal(dupRes.result.memoriesInserted, 0);
+    assert.equal(dupRes.result.memoriesDuplicate, 4);
+    assert.equal(dupRes.result.linksInserted, 0);
+    assert.equal(dupRes.result.linksSkipped, 2);
+    assert.equal(dupRes.result.commitmentsInserted, 0);
+    assert.equal(dupRes.result.commitmentsDuplicate, 2);
+
+    // Verify WebUI exportMemories works in both JSON and Markdown
+    const expJson = await worldDst.webUi('zh').invoke('main', 'exportMemories', [{ format: 'json', includeHistory: true }]);
+    assert.equal(expJson.format, 'json');
+    assert.equal(expJson.counts.memories, 4);
+    const expParsed = JSON.parse(expJson.content);
+    assert.equal(expParsed.format, KEEPSAKE_EXPORT_FORMAT);
+    assert.equal(expParsed.sync_cursors, undefined);
+    assert.equal(expParsed.audit_and_review, undefined);
+
+    const expMd = await worldDst.webUi('zh').invoke('main', 'exportMemories', [{ format: 'markdown', includeHistory: false }]);
+    assert.equal(expMd.format, 'markdown');
+    assert.equal(expMd.counts.memories, 2);
+
+    // 3. Test external JSON array, JSONL, plain Markdown list, and privacy blocking during import
+    const mixedImport = [
+      JSON.stringify({ summary: '喜欢喝无糖乌龙茶', kind: 'preference', tags: ['饮品'] }),
+      JSON.stringify({ summary: '不要存我的秘钥 sk-proj-1234567890abcdefghij', kind: 'fact' }),
+    ].join('\n');
+    const jsonlRes = await worldDst.webUi('zh').invoke('main', 'importMemories', [{ content: mixedImport, dryRun: false }]);
+    assert.equal(jsonlRes.result.detectedFormat, 'jsonl');
+    assert.equal(jsonlRes.result.memoriesInserted, 1);
+    assert.equal(jsonlRes.result.blockedPrivacy, 1);
+    assert.equal(jsonlRes.result.blockedSamples.length, 1);
+    assert.equal(jsonlRes.result.blockedSamples[0].redactedPreview.includes('1234567890abcdefghij'), false);
+    assert.equal(jsonlRes.snapshot.timeline.some((m) => m.summary.includes('1234567890')), false);
+    assert.ok(jsonlRes.snapshot.audits.some((a) => a.issueType === 'secret_blocked'));
+
+    // Commitment privacy guard & generic JSON array + plain text list
+    const extArray = JSON.stringify([
+      { text: '秋天想去京都看红叶', quote: '去年错过了东福寺。', source: 'notes' },
+      { summary: '' },
+    ]);
+    const arrRes = await worldDst.webUi('zh').invoke('main', 'importMemories', [{ content: extArray, dryRun: false }]);
+    assert.equal(arrRes.result.detectedFormat, 'json-array');
+    assert.equal(arrRes.result.memoriesInserted, 1);
+    assert.equal(arrRes.result.memoriesInvalid, 1);
+
+    const plainMd = '# 我的备忘\n---\n- 养了一只叫汤圆的橘猫\n* 每周五晚上看一部老电影\n';
+    const plainRes = await worldDst.webUi('zh').invoke('main', 'importMemories', [{ content: plainMd, dryRun: false }]);
+    assert.equal(plainRes.result.detectedFormat, 'markdown');
+    assert.equal(plainRes.result.memoriesInserted, 2);
+
+    // Malformed & oversized input guards
+    assert.throws(() => parseImportPayload('   '), /为空/);
+    assert.throws(() => parseImportPayload('{"memories": [1, 2'), /不完整/);
+    assert.throws(() => parseImportPayload('x'.repeat(MAX_IMPORT_BYTES + 10)), /超过上限/);
+
+    // Commitment with secret in title must be blocked
+    const badBundle = JSON.stringify({
+      format: KEEPSAKE_EXPORT_FORMAT,
+      memories: [],
+      commitments: [{ title: '记得保存 password=SuperSecretPassword123', dueMs: Date.now() + 60_000 }],
+    });
+    const badCommitRes = await worldDst.webUi('zh').invoke('main', 'importMemories', [{ content: badBundle, dryRun: false }]);
+    assert.equal(badCommitRes.result.commitmentsInserted, 0);
+    assert.equal(badCommitRes.result.blockedPrivacy, 1);
+
+    await worldDst.stop();
+    worldDst = null;
+  } finally {
+    try {
+      await worldDst?.stop();
+    } finally {
+      sbSrc.cleanup();
+      sbDst.cleanup();
     }
   }
 });

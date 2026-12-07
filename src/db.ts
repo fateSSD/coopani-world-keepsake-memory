@@ -12,6 +12,7 @@ export class PrivacyBlockedError extends Error {
   }
 }
 import {
+  localDateKey,
   localIso,
   type AuditIssueType,
   type AuditReviewItem,
@@ -25,6 +26,11 @@ import {
   type ReviewStatus,
   type TrustTier,
 } from './types.ts';
+import type {
+  ImportMemoriesResult,
+  KeepsakeExportLink,
+  ParsedImportPayload,
+} from './transfer.ts';
 import { buildSearchTokens, cosineInt8, embedTextLocally, quantizeInt8 } from './vector.ts';
 
 export interface InsertMemoryInput {
@@ -1026,5 +1032,471 @@ export class KeepsakeDb {
     const byWorld: Record<string, number> = {};
     for (const w of worldRows) byWorld[w.source_world] = w.c;
     return { totalActive, byWorld, openCommitments, pendingAudits, linksCount, coldArchivedCount, ftsAvailable: this.ftsAvailable };
+  }
+
+  exportRecords(opts?: { includeHistory?: boolean }): {
+    memories: MemoryItem[];
+    links: KeepsakeExportLink[];
+    commitments: CommitmentItem[];
+  } {
+    const includeHistory = opts?.includeHistory !== false;
+    const memRows = (
+      includeHistory
+        ? this.db
+            .prepare("SELECT * FROM memory_items WHERE review_status != 'rejected' ORDER BY recorded_at_ms ASC, id ASC")
+            .all()
+        : this.db
+            .prepare("SELECT * FROM memory_items WHERE review_status = 'active' AND cold_archived = 0 ORDER BY recorded_at_ms ASC, id ASC")
+            .all()
+    ) as Array<Record<string, unknown>>;
+
+    const memories = memRows.map((r) => this.rowToMemory(r));
+    const memIdSet = new Set(memories.map((m) => m.id));
+
+    const linkRows = this.db
+      .prepare('SELECT src_id, dst_id, relation, weight, created_at_ms FROM memory_links ORDER BY created_at_ms ASC, id ASC')
+      .all() as Array<Record<string, unknown>>;
+    const links: KeepsakeExportLink[] = [];
+    for (const r of linkRows) {
+      const srcId = String(r.src_id);
+      const dstId = String(r.dst_id);
+      if (!memIdSet.has(srcId) || !memIdSet.has(dstId)) continue;
+      links.push({
+        srcId,
+        dstId,
+        relation: r.relation as LinkRelation,
+        weight: Number(r.weight),
+        createdAtMs: Number(r.created_at_ms),
+      });
+    }
+
+    const commitRows = (
+      includeHistory
+        ? this.db.prepare('SELECT * FROM commitments ORDER BY due_ms ASC, id ASC').all()
+        : this.db
+            .prepare("SELECT * FROM commitments WHERE status IN ('open', 'reminded_once') ORDER BY due_ms ASC, id ASC")
+            .all()
+    ) as Array<Record<string, unknown>>;
+    const commitments = commitRows.map((r) => this.rowToCommitment(r));
+
+    return { memories, links, commitments };
+  }
+
+  importRecords(
+    payload: ParsedImportPayload,
+    opts?: { dryRun?: boolean; nowMs?: number },
+  ): ImportMemoriesResult {
+    const dryRun = Boolean(opts?.dryRun);
+    const nowMs = opts?.nowMs !== undefined && Number.isFinite(opts.nowMs) ? Math.floor(opts.nowMs) : Date.now();
+
+    const existingSourceRows = this.db
+      .prepare("SELECT id, source_key FROM memory_items WHERE source_key IS NOT NULL AND source_key != ''")
+      .all() as Array<{ id: string; source_key: string }>;
+    const existingSourceMap = new Map<string, string>();
+    for (const r of existingSourceRows) {
+      existingSourceMap.set(r.source_key, r.id);
+    }
+
+    const existingIds = new Set<string>(
+      (this.db.prepare('SELECT id FROM memory_items').all() as Array<{ id: string }>).map((r) => r.id),
+    );
+
+    const existingLinkRows = this.db
+      .prepare('SELECT src_id, dst_id, relation FROM memory_links')
+      .all() as Array<{ src_id: string; dst_id: string; relation: string }>;
+    const existingLinkKeys = new Set<string>();
+    for (const r of existingLinkRows) {
+      existingLinkKeys.add(`${r.src_id}\0${r.dst_id}\0${r.relation}`);
+    }
+
+    const existingCommitRows = this.db
+      .prepare('SELECT title, due_ms, promise_maker FROM commitments')
+      .all() as Array<{ title: string; due_ms: number; promise_maker: string }>;
+    const existingCommitKeys = new Set<string>();
+    for (const r of existingCommitRows) {
+      existingCommitKeys.add(`${r.title}\0${Number(r.due_ms)}\0${r.promise_maker}`);
+    }
+
+    const idMap = new Map<string, string>();
+    const batchSourceToId = new Map<string, string>();
+    const batchCommitKeys = new Set<string>();
+    const batchPrivacyKeys = new Set<string>();
+    const blockedSamples: ImportMemoriesResult['blockedSamples'] = [];
+
+    let memoriesInserted = 0;
+    let memoriesDuplicate = 0;
+    let memoriesInvalid = payload.invalidMemories;
+    let blockedPrivacy = 0;
+
+    interface PlannedMemory {
+      newId: string;
+      oldId: string;
+      kind: MemoryKind;
+      sourceWorld: string;
+      trustTier: TrustTier;
+      observerPeerId: string;
+      subjectPeerId: string;
+      validFrom: string;
+      validUntil: string | null;
+      supersededBy: string | null;
+      recordedAtUtc: string;
+      recordedAtLocal: string;
+      recordedAtMs: number;
+      summary: string;
+      rawQuote: string;
+      tags: string[];
+      emotionalValence: number;
+      importance: number;
+      accessCount: number;
+      lastAccessedAtMs: number;
+      stabilityDays: number;
+      isPinned: boolean;
+      reviewStatus: 'active' | 'superseded' | 'pending_review';
+      coldArchived: boolean;
+      sourceKey: string;
+    }
+
+    interface PendingPrivacyAudit {
+      sourceKeyHash: string;
+      ruleId: string;
+      ruleLabel: string;
+      sourceWorld: string;
+      sourceKeyPreview: string;
+      redactedPreview: string;
+    }
+
+    const plannedMemories: PlannedMemory[] = [];
+    const pendingPrivacyAudits: PendingPrivacyAudit[] = [];
+
+    for (const cand of payload.memories) {
+      const rawSummary = String(cand.summary ?? '').trim();
+      const rawQuoteFull = String(cand.rawQuote ?? '').trim();
+      const tags = (cand.tags ?? []).map((t) => String(t).trim()).filter(Boolean).slice(0, 12);
+      if (!rawSummary) {
+        memoriesInvalid += 1;
+        continue;
+      }
+
+      const recMs = Number.isFinite(cand.recordedAtMs) && cand.recordedAtMs > 0 ? Math.floor(cand.recordedAtMs) : nowMs;
+      const fallbackHash = createHash('sha1')
+        .update(`${cand.kind}\0${rawSummary}\0${rawQuoteFull}\0${localDateKey(recMs)}`)
+        .digest('hex')
+        .slice(0, 20);
+      const sourceKey = cand.sourceKey ? cand.sourceKey : `import:${fallbackHash}`;
+      const sourceKeyHash = createHash('sha1').update(sourceKey).digest('hex').slice(0, 16);
+
+      // 截断前全量隐私检测（严守截断前检测与审核表脱敏红线）
+      const privacy = checkPrivacyGuard(`${rawSummary}\n${rawQuoteFull}\n${tags.join(' ')}`);
+      if (privacy.blocked) {
+        blockedPrivacy += 1;
+        if (blockedSamples.length < 5) {
+          blockedSamples.push({
+            kind: 'memory',
+            ruleLabel: privacy.ruleLabel,
+            redactedPreview: privacy.redactedPreview,
+          });
+        }
+        if (!dryRun && !batchPrivacyKeys.has(sourceKeyHash) && !this.getCursor(`privacy-blocked:${sourceKeyHash}`)) {
+          batchPrivacyKeys.add(sourceKeyHash);
+          pendingPrivacyAudits.push({
+            sourceKeyHash,
+            ruleId: privacy.ruleId,
+            ruleLabel: privacy.ruleLabel,
+            sourceWorld: cand.sourceWorld || 'import',
+            sourceKeyPreview: redactSensitiveText(sourceKey),
+            redactedPreview: privacy.redactedPreview,
+          });
+        }
+        continue;
+      }
+
+      const existingId = existingSourceMap.get(sourceKey);
+      if (existingId) {
+        memoriesDuplicate += 1;
+        if (cand.oldId) idMap.set(cand.oldId, existingId);
+        continue;
+      }
+      const batchExistingId = batchSourceToId.get(sourceKey);
+      if (batchExistingId) {
+        memoriesDuplicate += 1;
+        if (cand.oldId) idMap.set(cand.oldId, batchExistingId);
+        continue;
+      }
+
+      const newId = `mem-${recMs}-${randomUUID().slice(0, 8)}`;
+      batchSourceToId.set(sourceKey, newId);
+      if (cand.oldId) idMap.set(cand.oldId, newId);
+
+      const recordedAtUtc = new Date(recMs).toISOString();
+      const recordedAtLocal = localIso(recMs);
+      plannedMemories.push({
+        newId,
+        oldId: cand.oldId,
+        kind: cand.kind,
+        sourceWorld: cand.sourceWorld || 'import',
+        trustTier: cand.trustTier || 'user',
+        observerPeerId: cand.observerPeerId || 'pet',
+        subjectPeerId: cand.subjectPeerId || 'user',
+        validFrom: cand.validFrom || recordedAtLocal,
+        validUntil: cand.validUntil ?? null,
+        supersededBy: cand.supersededBy ?? null,
+        recordedAtUtc,
+        recordedAtLocal,
+        recordedAtMs: recMs,
+        summary: rawSummary.slice(0, 120),
+        rawQuote: rawQuoteFull.slice(0, 600),
+        tags,
+        emotionalValence: cand.emotionalValence,
+        importance: cand.importance,
+        accessCount: cand.accessCount,
+        lastAccessedAtMs: cand.lastAccessedAtMs,
+        stabilityDays: cand.stabilityDays,
+        isPinned: cand.isPinned,
+        reviewStatus: cand.reviewStatus,
+        coldArchived: cand.coldArchived,
+        sourceKey,
+      });
+      memoriesInserted += 1;
+    }
+
+    const resolveTargetMemId = (refId: string): string => {
+      if (!refId) return '';
+      const mapped = idMap.get(refId);
+      if (mapped) return mapped;
+      return existingIds.has(refId) ? refId : '';
+    };
+
+    let linksInserted = 0;
+    let linksSkipped = 0;
+    const plannedLinks: Array<{ srcId: string; dstId: string; relation: LinkRelation; weight: number; createdAtMs: number }> = [];
+    const batchLinkKeys = new Set<string>();
+    for (const l of payload.links) {
+      const srcActual = resolveTargetMemId(l.srcId);
+      const dstActual = resolveTargetMemId(l.dstId);
+      if (!srcActual || !dstActual || srcActual === dstActual) {
+        linksSkipped += 1;
+        continue;
+      }
+      const key = `${srcActual}\0${dstActual}\0${l.relation}`;
+      if (existingLinkKeys.has(key) || batchLinkKeys.has(key)) {
+        linksSkipped += 1;
+        continue;
+      }
+      batchLinkKeys.add(key);
+      plannedLinks.push({
+        srcId: srcActual,
+        dstId: dstActual,
+        relation: l.relation,
+        weight: l.weight,
+        createdAtMs: l.createdAtMs,
+      });
+      linksInserted += 1;
+    }
+
+    let commitmentsInserted = 0;
+    let commitmentsDuplicate = 0;
+    let commitmentsInvalid = payload.invalidCommitments;
+    const plannedCommitments: Array<{
+      id: string;
+      title: string;
+      promiseMaker: CommitmentItem['promiseMaker'];
+      dueAtUtc: string;
+      dueAtLocal: string;
+      dueMs: number;
+      softWindowHours: number;
+      toneHint: CommitmentItem['toneHint'];
+      status: CommitmentStatus;
+      sourceMemoryId: string;
+      lastRemindedAtMs: number;
+      createdAtLocal: string;
+    }> = [];
+
+    for (const c of payload.commitments) {
+      const rawTitle = String(c.title ?? '').trim();
+      if (!rawTitle || !Number.isFinite(c.dueMs)) {
+        commitmentsInvalid += 1;
+        continue;
+      }
+      const privacy = checkPrivacyGuard(rawTitle);
+      if (privacy.blocked) {
+        blockedPrivacy += 1;
+        if (blockedSamples.length < 5) {
+          blockedSamples.push({
+            kind: 'commitment',
+            ruleLabel: privacy.ruleLabel,
+            redactedPreview: privacy.redactedPreview,
+          });
+        }
+        continue;
+      }
+      const title = rawTitle.slice(0, 140);
+      const dueMs = Math.floor(c.dueMs);
+      const commitKey = `${title}\0${dueMs}\0${c.promiseMaker}`;
+      if (existingCommitKeys.has(commitKey) || batchCommitKeys.has(commitKey)) {
+        commitmentsDuplicate += 1;
+        continue;
+      }
+      batchCommitKeys.add(commitKey);
+      plannedCommitments.push({
+        id: `cmt-${nowMs}-${randomUUID().slice(0, 6)}`,
+        title,
+        promiseMaker: c.promiseMaker,
+        dueAtUtc: new Date(dueMs).toISOString(),
+        dueAtLocal: localIso(dueMs),
+        dueMs,
+        softWindowHours: c.softWindowHours,
+        toneHint: c.toneHint,
+        status: c.status,
+        sourceMemoryId: resolveTargetMemId(c.sourceMemoryId),
+        lastRemindedAtMs: c.lastRemindedAtMs,
+        createdAtLocal: c.createdAtLocal || localIso(nowMs),
+      });
+      commitmentsInserted += 1;
+    }
+
+    if (!dryRun && (plannedMemories.length > 0 || plannedLinks.length > 0 || plannedCommitments.length > 0 || pendingPrivacyAudits.length > 0)) {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const pa of pendingPrivacyAudits) {
+          this.setCursor(`privacy-blocked:${pa.sourceKeyHash}`, pa.ruleId, nowMs);
+          this.addAudit(
+            pa.sourceKeyHash,
+            'secret_blocked',
+            {
+              ruleId: pa.ruleId,
+              ruleLabel: pa.ruleLabel,
+              sourceWorld: pa.sourceWorld,
+              sourceKeyHash: pa.sourceKeyHash,
+              sourceKeyPreview: pa.sourceKeyPreview,
+              redactedPreview: pa.redactedPreview,
+            },
+            nowMs,
+          );
+        }
+
+        const insertMemStmt = this.db.prepare(`
+          INSERT INTO memory_items (
+            id, kind, source_world, trust_tier, observer_peer_id, subject_peer_id,
+            valid_from, valid_until, superseded_by, recorded_at_utc, recorded_at_local, recorded_at_ms,
+            summary, raw_quote, tags_json, emotional_valence, importance,
+            access_count, last_accessed_at_ms, stability_days, is_pinned, review_status, cold_archived, source_key
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        const insertFtsStmt = this.ftsAvailable
+          ? this.db.prepare('INSERT INTO memory_fts (item_id, body) VALUES (?, ?)')
+          : null;
+        const insertVecStmt = this.db.prepare(
+          'INSERT INTO memory_vectors (item_id, model_id, vec_int8, norm_scale) VALUES (?, ?, ?, ?)',
+        );
+
+        for (const m of plannedMemories) {
+          insertMemStmt.run(
+            m.newId,
+            m.kind,
+            m.sourceWorld,
+            m.trustTier,
+            m.observerPeerId,
+            m.subjectPeerId,
+            m.validFrom,
+            m.validUntil,
+            m.recordedAtUtc,
+            m.recordedAtLocal,
+            m.recordedAtMs,
+            m.summary,
+            m.rawQuote,
+            JSON.stringify(m.tags),
+            m.emotionalValence,
+            m.importance,
+            m.accessCount,
+            m.lastAccessedAtMs,
+            m.stabilityDays,
+            m.isPinned ? 1 : 0,
+            m.reviewStatus,
+            m.coldArchived ? 1 : 0,
+            m.sourceKey,
+          );
+
+          if (insertFtsStmt) {
+            const ftsBody = buildSearchTokens(`${m.summary} ${m.rawQuote} ${m.tags.join(' ')}`);
+            insertFtsStmt.run(m.newId, ftsBody);
+          }
+
+          const { q, scale } = quantizeInt8(embedTextLocally(`${m.summary} ${m.tags.join(' ')} ${m.rawQuote}`));
+          const vecBytes = new Uint8Array(q.buffer, q.byteOffset, q.byteLength);
+          insertVecStmt.run(m.newId, 'local-int8-128', vecBytes, scale);
+        }
+
+        const updateSupStmt = this.db.prepare('UPDATE memory_items SET superseded_by = ? WHERE id = ?');
+        for (const m of plannedMemories) {
+          if (!m.supersededBy) continue;
+          const mappedSup = resolveTargetMemId(m.supersededBy);
+          if (mappedSup && mappedSup !== m.newId) {
+            updateSupStmt.run(mappedSup, m.newId);
+          }
+        }
+
+        const insertLinkStmt = this.db.prepare(
+          'INSERT OR IGNORE INTO memory_links (src_id, dst_id, relation, weight, created_at_ms) VALUES (?, ?, ?, ?, ?)',
+        );
+        for (const l of plannedLinks) {
+          insertLinkStmt.run(l.srcId, l.dstId, l.relation, l.weight, l.createdAtMs);
+        }
+
+        const insertCommitStmt = this.db.prepare(`
+          INSERT INTO commitments (
+            id, title, promise_maker, due_at_utc, due_at_local, due_ms,
+            soft_window_hours, tone_hint, status, source_memory_id, last_reminded_at_ms, created_at_local
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        for (const c of plannedCommitments) {
+          insertCommitStmt.run(
+            c.id,
+            c.title,
+            c.promiseMaker,
+            c.dueAtUtc,
+            c.dueAtLocal,
+            c.dueMs,
+            c.softWindowHours,
+            c.toneHint,
+            c.status,
+            c.sourceMemoryId,
+            c.lastRemindedAtMs,
+            c.createdAtLocal,
+          );
+        }
+
+        this.db.exec('COMMIT');
+      } catch (err) {
+        try {
+          this.db.exec('ROLLBACK');
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+
+      if (plannedMemories.length > 0) {
+        this.reloadVectorCache();
+      }
+    }
+
+    return {
+      dryRun,
+      detectedFormat: payload.detectedFormat,
+      memoriesTotal: payload.memories.length + payload.invalidMemories,
+      memoriesInserted,
+      memoriesDuplicate,
+      memoriesInvalid,
+      linksTotal: payload.links.length,
+      linksInserted,
+      linksSkipped,
+      commitmentsTotal: payload.commitments.length + payload.invalidCommitments,
+      commitmentsInserted,
+      commitmentsDuplicate,
+      commitmentsInvalid,
+      blockedPrivacy,
+      blockedSamples,
+      warnings: payload.warnings,
+    };
   }
 }

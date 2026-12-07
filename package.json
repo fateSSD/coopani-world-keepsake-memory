@@ -1,6 +1,6 @@
 {
   "name": "coopani-world-keepsake-memory",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "type": "module",
   "description": "拾光手账（需 Coopanion 0.2.22+）：零编译 node:sqlite（WAL+FTS5+Int8向量）伴侣记忆中枢，只读串联六大扩展与交接笔记，含双时态消解、承诺调度与芦苇色手账面板。",
   "author": {
@@ -29,8 +29,8 @@
     "displayName": "拾光手账",
     "describe": "describe.json",
     "icon": "assets/icon.svg",
-    "webUiClient": "web/panel-0.1.2.js",
-    "webUiStyle": "web/panel-0.1.2.css",
+    "webUiClient": "web/panel-0.1.3.js",
+    "webUiStyle": "web/panel-0.1.3.css",
     "tags": [
       "memory",
       "companion",

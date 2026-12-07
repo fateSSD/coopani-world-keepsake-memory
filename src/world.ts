@@ -26,6 +26,13 @@ import { runDreamerConsolidation } from './dreamer.ts';
 import { ingestFromEventStore, ingestOpenJsonlInbox, stripDialogueHeader } from './event-bus-adapter.ts';
 import { checkPrivacyGuard } from './privacy.ts';
 import { KEEPSAKE_DESCRIBE_SPEC } from './tools.ts';
+import {
+  formatExportMarkdown,
+  KEEPSAKE_EXPORT_FORMAT,
+  KEEPSAKE_EXPORT_SCHEMA_VERSION,
+  parseImportPayload,
+  type KeepsakeExportBundle,
+} from './transfer.ts';
 import { localDateKey, localIso, type MemoryKind } from './types.ts';
 import { embedText, embedTextLocally, quantizeInt8 } from './vector.ts';
 
@@ -34,9 +41,9 @@ const PKG_FILE = fileURLToPath(new URL('../package.json', import.meta.url));
 
 const PKG_VERSION: string = (() => {
   try {
-    return (JSON.parse(readFileSync(PKG_FILE, 'utf8')) as { version?: string }).version ?? '0.1.2';
+    return (JSON.parse(readFileSync(PKG_FILE, 'utf8')) as { version?: string }).version ?? '0.1.3';
   } catch {
-    return '0.1.2';
+    return '0.1.3';
   }
 })();
 
@@ -824,6 +831,68 @@ export class KeepsakeWorld implements World {
             throw new Error('记忆库已停止');
           }
           return this.buildUiSnapshot(this.db);
+        }
+        if (method === 'exportMemories') {
+          const optsObj =
+            args?.[0] && typeof args[0] === 'object' ? (args[0] as { format?: unknown; includeHistory?: unknown }) : {};
+          const format = optsObj.format === 'markdown' ? 'markdown' : 'json';
+          const includeHistory = optsObj.includeHistory !== false;
+          const nowMs = Date.now();
+          const exportedAtUtc = new Date(nowMs).toISOString();
+          const exportedAtLocal = localIso(nowMs);
+          const records = db.exportRecords({ includeHistory });
+          const bundle: KeepsakeExportBundle = {
+            format: KEEPSAKE_EXPORT_FORMAT,
+            schemaVersion: KEEPSAKE_EXPORT_SCHEMA_VERSION,
+            exportedAtUtc,
+            exportedAtLocal,
+            exporterVersion: PKG_VERSION,
+            botName: this.opts.botName || 'Coopanion',
+            includeHistory,
+            counts: {
+              memories: records.memories.length,
+              links: records.links.length,
+              commitments: records.commitments.length,
+            },
+            memories: records.memories,
+            links: records.links,
+            commitments: records.commitments,
+          };
+          const stamp = exportedAtLocal.slice(0, 19).replace(/[-:]/g, '').replace('T', '-');
+          if (format === 'markdown') {
+            return {
+              format: 'markdown',
+              filename: `keepsake-memory-${stamp}.md`,
+              mime: 'text/markdown;charset=utf-8',
+              content: formatExportMarkdown(bundle),
+              counts: bundle.counts,
+            };
+          }
+          return {
+            format: 'json',
+            filename: `keepsake-memory-${stamp}.json`,
+            mime: 'application/json;charset=utf-8',
+            content: JSON.stringify(bundle, null, 2),
+            counts: bundle.counts,
+          };
+        }
+        if (method === 'importMemories') {
+          const arg0 = args?.[0];
+          const content =
+            typeof arg0 === 'string'
+              ? arg0
+              : arg0 && typeof arg0 === 'object' && typeof (arg0 as { content?: unknown }).content === 'string'
+                ? (arg0 as { content: string }).content
+                : '';
+          const dryRun =
+            Boolean(arg0 && typeof arg0 === 'object' && (arg0 as { dryRun?: unknown }).dryRun);
+          const nowMs = Date.now();
+          const parsed = parseImportPayload(content, nowMs);
+          const result = db.importRecords(parsed, { dryRun, nowMs });
+          if (dryRun) {
+            return { result };
+          }
+          return { result, snapshot: this.buildUiSnapshot(db) };
         }
         throw new Error(`没有这个方法：${method}`);
       },

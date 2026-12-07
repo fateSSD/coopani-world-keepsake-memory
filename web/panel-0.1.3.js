@@ -35,17 +35,47 @@ async function copyText(text, doc, container) {
   }
 }
 
+function downloadTextFile(filename, mime, content, doc, container) {
+  try {
+    const win = doc.defaultView || (typeof window !== 'undefined' ? window : null);
+    const BlobCtor = win?.Blob || globalThis.Blob;
+    const UrlApi = win?.URL || globalThis.URL;
+    if (typeof BlobCtor !== 'function' || typeof UrlApi?.createObjectURL !== 'function' || !container?.isConnected) {
+      return false;
+    }
+    const blob = new BlobCtor([content], { type: mime || 'text/plain;charset=utf-8' });
+    const url = UrlApi.createObjectURL(blob);
+    const a = doc.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.style.display = 'none';
+    container.appendChild(a);
+    a.click();
+    container.removeChild(a);
+    setTimeout(() => {
+      try {
+        UrlApi.revokeObjectURL(url);
+      } catch {
+        // ignore
+      }
+    }, 1000);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function buildDiagnostics(snap) {
   const st = snap?.stats || {};
   return [
-    `coopani-world-keepsake-memory v${snap?.version || '0.1.2'}`,
+    `coopani-world-keepsake-memory v${snap?.version || '0.1.3'}`,
     `fts=${Boolean(st.ftsAvailable)} active=${st.totalActive ?? 0} links=${st.linksCount ?? 0}`,
     `openCommits=${st.openCommitments ?? 0} pendingAudits=${st.pendingAudits ?? 0} coldArchived=${st.coldArchivedCount ?? 0}`,
   ].join('\n');
 }
 
 function buildSuggestionTemplate(snap, isZh) {
-  const ver = snap?.version || '0.1.2';
+  const ver = snap?.version || '0.1.3';
   if (isZh) {
     return [
       `【建议/反馈】拾光手账（coopani-world-keepsake-memory）v${ver}`,
@@ -82,6 +112,12 @@ export default {
         let feedback = '';
         let detailsOpen = false;
         let refreshing = false;
+        let exportIncludeHistory = true;
+        let importText = '';
+        let importFileName = '';
+        let importFileBytes = 0;
+        let importPreview = null;
+        let transferBusy = false;
         const expandedIds = new Set();
         const copyGenByKey = new Map();
 
@@ -246,6 +282,81 @@ export default {
           `;
         }
 
+        function formatLabel(fmt) {
+          if (fmt === 'keepsake-json') return isZh ? '拾光手账 JSON 完整备份' : 'Keepsake JSON Bundle';
+          if (fmt === 'json-array') return isZh ? '通用 JSON 记忆列表' : 'Generic JSON Array';
+          if (fmt === 'jsonl') return isZh ? 'JSONL 逐行记忆' : 'JSONL Lines';
+          return isZh ? 'Markdown / 文本清单' : 'Markdown / Plain List';
+        }
+
+        function renderTransfer() {
+          const previewHtml = importPreview
+            ? `
+              <div class="km-preview-box">
+                <div class="km-row" style="justify-content:space-between;margin-bottom:6px;">
+                  <strong>${isZh ? '校验预览结果' : 'Validation Preview'}</strong>
+                  <span class="km-tag">${esc(formatLabel(importPreview.detectedFormat))}</span>
+                </div>
+                <div class="km-preview-grid">
+                  <div>${isZh ? '记忆卡' : 'Memories'}：${importPreview.memoriesTotal} 条（预计新增 <strong>${importPreview.memoriesInserted}</strong> · 重复跳过 ${importPreview.memoriesDuplicate}${importPreview.memoriesInvalid ? ` · 格式跳过 ${importPreview.memoriesInvalid}` : ''}）</div>
+                  <div>${isZh ? '关联边' : 'Links'}：${importPreview.linksTotal} 条（预计新增 <strong>${importPreview.linksInserted}</strong> · 跳过 ${importPreview.linksSkipped}）</div>
+                  <div>${isZh ? '温柔承诺' : 'Commitments'}：${importPreview.commitmentsTotal} 条（预计新增 <strong>${importPreview.commitmentsInserted}</strong> · 重复 ${importPreview.commitmentsDuplicate}${importPreview.commitmentsInvalid ? ` · 无效 ${importPreview.commitmentsInvalid}` : ''}）</div>
+                  <div>${isZh ? '隐私拦截' : 'Privacy Blocked'}：${importPreview.blockedPrivacy} 条</div>
+                </div>
+                ${(importPreview.warnings || []).length > 0
+                  ? `<div class="km-muted" style="margin-top:6px;">${importPreview.warnings.map((w) => `· ${esc(w)}`).join('<br />')}</div>`
+                  : ''}
+                ${(importPreview.blockedSamples || []).length > 0
+                  ? `<div class="km-feedback is-err" style="margin-top:8px;">${isZh ? '以下条目命中 13 条隐私禁写红线，导入时将被拦截（仅展示脱敏预览）：' : 'Blocked by privacy guard (redacted preview):'}<br />${importPreview.blockedSamples.map((s) => `· [${esc(s.kind)}] ${esc(s.ruleLabel)}：${esc(s.redactedPreview)}`).join('<br />')}</div>`
+                  : ''}
+              </div>
+            `
+            : '';
+
+          return `
+            <div class="km-card">
+              <h3 class="km-title" style="font-size:13px;margin-bottom:4px;">${isZh ? '导出记忆备份' : 'Export Memories'}</h3>
+              <p class="km-section-desc">${isZh
+                ? '用途：将本地记忆卡片（含星标、双时态有效期）、关联星图边与温柔承诺导出为跨设备迁移用的 JSON 完整备份，或导出为便于阅读整理的 Markdown 手账（不含内部巡检游标与已驳回记录）。'
+                : 'Export memories, links, and commitments as a portable JSON bundle or readable Markdown journal.'}</p>
+              <label class="km-check">
+                <input type="checkbox" data-role="export-history" ${exportIncludeHistory ? 'checked' : ''} />
+                <span>${isZh ? '包含已过时与冷归档记忆（完整迁移备份）' : 'Include superseded and cold-archived history'}</span>
+              </label>
+              <div class="km-row" style="margin-top:8px;">
+                <button type="button" class="km-btn" data-action="export-json" ${transferBusy ? 'disabled' : ''}>${isZh ? '导出 JSON 备份' : 'Export JSON'}</button>
+                <button type="button" class="km-btn km-btn-ghost" data-action="export-md" ${transferBusy ? 'disabled' : ''}>${isZh ? '导出 Markdown 手账' : 'Export Markdown'}</button>
+                <button type="button" class="km-btn km-btn-ghost" data-action="copy-export-json" ${transferBusy ? 'disabled' : ''}>${isZh ? '复制 JSON 备份' : 'Copy JSON'}</button>
+              </div>
+            </div>
+
+            <div class="km-card">
+              <h3 class="km-title" style="font-size:13px;margin-bottom:4px;">${isZh ? '导入记忆（增量合并 · 幂等去重）' : 'Import Memories (Incremental)'}</h3>
+              <p class="km-section-desc">${isZh
+                ? '用途：支持导入拾光手账 JSON 备份、通用 JSON/JSONL 列表，或 Markdown / 纯文本逐条清单（单次 ≤ 10MB / ≤ 10,000 条）。严格经过 13 条隐私禁写拦截与 sourceKey 幂等去重，绝不覆盖或清空现有记忆库。'
+                : 'Supports Keepsake JSON bundles, JSON arrays, JSONL, and Markdown/text lists (<= 10MB). Runs privacy guard and idempotent deduplication without overwriting existing records.'}</p>
+              <input type="file" data-role="import-file" accept=".json,.jsonl,.md,.txt,application/json,text/plain,text/markdown" style="display:none;" />
+              <div class="km-row" style="margin-bottom:8px;">
+                <button type="button" class="km-btn km-btn-ghost" data-action="pick-import-file" ${transferBusy ? 'disabled' : ''}>${isZh ? '选择本地文件' : 'Choose File'}</button>
+                ${importFileName
+                  ? `<span class="km-muted">${esc(importFileName)}（${(importFileBytes / 1024).toFixed(1)} KB）</span>`
+                  : `<span class="km-muted">${isZh ? '也可直接在下方粘贴文本或 JSON 内容' : 'Or paste JSON / Markdown below'}</span>`}
+                ${(importText || importFileName || importPreview)
+                  ? `<button type="button" class="km-btn km-btn-ghost km-btn-xs" data-action="clear-import" ${transferBusy ? 'disabled' : ''}>${isZh ? '清空' : 'Clear'}</button>`
+                  : ''}
+              </div>
+              <textarea class="km-textarea" data-role="import-input" rows="6" placeholder="${isZh
+                ? '粘贴 JSON 备份、JSONL 或 Markdown 记忆清单（每行一条事实，如：- 喜欢喝无糖乌龙茶）…'
+                : 'Paste JSON bundle, JSONL, or Markdown memory list...'}">${esc(importText)}</textarea>
+              <div class="km-row" style="margin-top:8px;">
+                <button type="button" class="km-btn km-btn-ghost" data-action="preview-import" ${transferBusy ? 'disabled' : ''}>${isZh ? '预览校验' : 'Preview & Validate'}</button>
+                <button type="button" class="km-btn" data-action="commit-import" ${transferBusy ? 'disabled' : ''}>${isZh ? '确认增量导入' : 'Confirm Import'}</button>
+              </div>
+              ${previewHtml}
+            </div>
+          `;
+        }
+
         function render() {
           if (ctx.signal.aborted) return;
           if (!snap || snap.error) {
@@ -259,7 +370,9 @@ export default {
               ? renderCommitments()
               : activeView === 'graph'
                 ? renderGraph()
-                : renderReview();
+                : activeView === 'transfer'
+                  ? renderTransfer()
+                  : renderReview();
 
           root.innerHTML = `
             <div class="km-header">
@@ -297,6 +410,7 @@ export default {
               <button type="button" class="km-tab${activeView === 'commitments' ? ' is-active' : ''}" data-view="commitments">温柔承诺簿</button>
               <button type="button" class="km-tab${activeView === 'graph' ? ' is-active' : ''}" data-view="graph">记忆星图列表</button>
               <button type="button" class="km-tab${activeView === 'review' ? ' is-active' : ''}" data-view="review">审核与隐私抽屉</button>
+              <button type="button" class="km-tab${activeView === 'transfer' ? ' is-active' : ''}" data-view="transfer">${isZh ? '导入与导出' : 'Import / Export'}</button>
             </div>
 
             ${viewHtml}
@@ -342,7 +456,9 @@ export default {
         async function refresh() {
           if (refreshing || ctx.signal.aborted) return;
           const active = doc.activeElement;
-          if (active?.getAttribute?.('data-role') === 'search-input') return;
+          const activeRole = active?.getAttribute?.('data-role');
+          if (activeRole === 'search-input' || activeRole === 'import-input') return;
+          if (activeView === 'transfer' && (importText.length > 0 || importPreview !== null || transferBusy)) return;
           refreshing = true;
           try {
             const next = await ctx.invoke('snapshot', []);
@@ -366,9 +482,55 @@ export default {
           if (e.target instanceof doc.defaultView.HTMLDetailsElement) detailsOpen = e.target.open;
         }, { capture: true, signal: ctx.signal });
 
+        root.addEventListener('change', (e) => {
+          const target = e.target;
+          const role = target?.getAttribute?.('data-role');
+          if (role === 'export-history') {
+            exportIncludeHistory = Boolean(target.checked);
+            return;
+          }
+          if (role === 'import-file') {
+            const file = target.files && target.files[0];
+            if (!file) return;
+            if (file.size > 10 * 1024 * 1024) {
+              errMsg = `文件体积超出上限（${(file.size / (1024 * 1024)).toFixed(1)} MB > 10 MB）。`;
+              render();
+              return;
+            }
+            const win = doc.defaultView || (typeof window !== 'undefined' ? window : null);
+            const ReaderCtor = win?.FileReader || globalThis.FileReader;
+            if (typeof ReaderCtor !== 'function') {
+              errMsg = '当前浏览器环境不支持本地文件读取，请改用下方文本框粘贴导入。';
+              render();
+              return;
+            }
+            const reader = new ReaderCtor();
+            reader.onload = () => {
+              if (ctx.signal.aborted) return;
+              importText = typeof reader.result === 'string' ? reader.result : '';
+              importFileName = file.name || 'import.txt';
+              importFileBytes = file.size || importText.length;
+              importPreview = null;
+              errMsg = '';
+              feedback = `已读取文件「${importFileName}」（${importText.length} 字符），可先点「预览校验」或直接「确认增量导入」。`;
+              render();
+            };
+            reader.onerror = () => {
+              if (ctx.signal.aborted) return;
+              errMsg = '读取本地文件失败，请检查文件编码是否为 UTF-8。';
+              render();
+            };
+            reader.readAsText(file, 'utf-8');
+          }
+        }, { signal: ctx.signal });
+
         root.addEventListener('input', (e) => {
-          if (e.target instanceof doc.defaultView.HTMLInputElement && e.target.getAttribute('data-role') === 'search-input') {
+          const role = e.target?.getAttribute?.('data-role');
+          if (role === 'search-input') {
             searchQuery = e.target.value;
+          } else if (role === 'import-input') {
+            importText = e.target.value;
+            importPreview = null;
           }
         }, { signal: ctx.signal });
 
@@ -474,6 +636,72 @@ export default {
               const ok = await copyText(FEEDBACK_EMAIL, doc, root);
               if (!ctx.signal.aborted) {
                 flashBtn(btn, 'copy-email', ok ? (isZh ? '已复制 ✓' : 'Copied ✓') : '复制失败', isZh ? '复制邮箱' : 'Copy Email');
+              }
+            } else if (act === 'pick-import-file') {
+              const fileInput = root.querySelector?.('input[data-role="import-file"]');
+              fileInput?.click?.();
+            } else if (act === 'clear-import') {
+              importText = '';
+              importFileName = '';
+              importFileBytes = 0;
+              importPreview = null;
+              feedback = '';
+              errMsg = '';
+              render();
+            } else if (act === 'export-json' || act === 'export-md' || act === 'copy-export-json') {
+              transferBusy = true;
+              errMsg = '';
+              render();
+              try {
+                const fmt = act === 'export-md' ? 'markdown' : 'json';
+                const exp = await ctx.invoke('exportMemories', [{ format: fmt, includeHistory: exportIncludeHistory }]);
+                if (ctx.signal.aborted) return;
+                if (act === 'copy-export-json') {
+                  const ok = await copyText(exp.content || '', doc, root);
+                  feedback = ok
+                    ? `已复制 JSON 备份（记忆 ${exp.counts?.memories ?? 0} 条 · 关联 ${exp.counts?.links ?? 0} 条 · 承诺 ${exp.counts?.commitments ?? 0} 条）。`
+                    : '复制失败，请使用「导出 JSON 备份」下载文件。';
+                } else {
+                  const ok = downloadTextFile(exp.filename || `keepsake-memory.${fmt === 'markdown' ? 'md' : 'json'}`, exp.mime, exp.content || '', doc, root);
+                  feedback = ok
+                    ? `已开始下载 ${exp.filename}（记忆 ${exp.counts?.memories ?? 0} 条 · 关联 ${exp.counts?.links ?? 0} 条 · 承诺 ${exp.counts?.commitments ?? 0} 条）。`
+                    : '浏览器拦截了下载，可改点「复制 JSON 备份」手动保存。';
+                }
+              } finally {
+                transferBusy = false;
+                if (!ctx.signal.aborted) render();
+              }
+            } else if (act === 'preview-import' || act === 'commit-import') {
+              if (!importText.trim()) {
+                errMsg = '请先选择本地文件或粘贴要导入的记忆内容。';
+                render();
+                return;
+              }
+              const dryRun = act === 'preview-import';
+              transferBusy = true;
+              errMsg = '';
+              render();
+              try {
+                const res = await ctx.invoke('importMemories', [{ content: importText, dryRun }]);
+                if (ctx.signal.aborted) return;
+                const r = res.result;
+                if (dryRun) {
+                  importPreview = r;
+                  feedback = `校验通过（${formatLabel(r.detectedFormat)}）：预计新增记忆 ${r.memoriesInserted} 条、关联边 ${r.linksInserted} 条、承诺 ${r.commitmentsInserted} 条（重复跳过 ${r.memoriesDuplicate} 条${r.blockedPrivacy ? ` · 隐私拦截 ${r.blockedPrivacy} 条` : ''}）。`;
+                } else {
+                  if (res.snapshot) {
+                    snap = res.snapshot;
+                    lastJson = JSON.stringify(snap);
+                  }
+                  importPreview = null;
+                  importText = '';
+                  importFileName = '';
+                  importFileBytes = 0;
+                  feedback = `导入完成（${formatLabel(r.detectedFormat)}）：新增记忆 ${r.memoriesInserted} 条、关联边 ${r.linksInserted} 条、承诺 ${r.commitmentsInserted} 条；重复跳过 ${r.memoriesDuplicate} 条${r.blockedPrivacy ? `，隐私拦截 ${r.blockedPrivacy} 条` : ''}。`;
+                }
+              } finally {
+                transferBusy = false;
+                if (!ctx.signal.aborted) render();
               }
             }
           } catch (err) {
