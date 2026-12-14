@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.2.1 - 2026-12-14
+
+- 修复 console/PIN 合成标记被误当作 OneBot 发言人昵称并回流到摘要/标签/反思：`parseOneBotSpeaker` 现在先 `stripConsolePinMarkers` 再抽取方括号昵称，并丢弃空串、含 `|`、以 `PIN:` 开头的标记型昵称候选，回退用 `qqId` 兜底；`[console|PIN:SAMPLE]` 不再进入 `summary` / `rawQuote` / `tags` 或全文索引。同步面板资产 `web/panel-0.2.1.{js,css}`，保留既有 `0.1.3` / `0.2.0` 面板资产。
+
 ## 0.2.0 - 2026-12-14
 
 - Added `ownerQqIds` hot-updatable owner configuration (EN/ZH schema) and an explicit OneBot speaker-attribution model: `parseOneBotSpeaker` resolves group/QQ/nickname/self markers into self/owner/friend tiers (legacy configs missing `onebot` are forced to `external`), daily OneBot quota is bucketed per group at 20 messages, and core attribution tags are de-duplicated with a cap of 10.

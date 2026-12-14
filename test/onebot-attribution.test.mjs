@@ -300,3 +300,75 @@ test('onebot 缺 meta.raw.sender / 缺 meta 时按 senderKey 或正文抬头降�
     sb.cleanup();
   }
 });
+
+test('onebot console/PIN 合成标记不得当作昵称回流摘要/标签/反思/全文索引（判据 6）', () => {
+  const sb = makeSandbox();
+  try {
+    const db = sb.makeDb();
+    const BODY = '今天群里聊起晚秋和初雪大家都很开心呀';
+    // 无 sender.card / 无 sender.nickname 的合成信封，开头带 [console|PIN:SAMPLE] 标记
+    const events = [
+      onebotEv(1, `[console|PIN:SAMPLE] ${BODY}`, {
+        groupId: 1134275943,
+        senderKey: '10086',
+      }),
+    ];
+    const out = ingestFromEventStore(db, makeStore(events), {
+      ownerQqIds: '10086',
+      nowMs: NOW,
+    });
+    assert.equal(out.inserted, 1);
+
+    const items = db.listTimeline(20, 'onebot');
+    assert.equal(items.length, 1);
+    const item = items[0];
+    const markers = ['console', 'PIN:', 'SAMPLE'];
+
+    for (const field of ['summary', 'rawQuote']) {
+      for (const token of markers) {
+        assert.ok(
+          !item[field].toLowerCase().includes(token.toLowerCase()),
+          `item.${field} 残留标记 ${token}: ${item[field]}`,
+        );
+      }
+    }
+    for (const tag of item.tags) {
+      for (const token of markers) {
+        assert.ok(!tag.toLowerCase().includes(token.toLowerCase()), `item.tags 残留标记 ${token}: ${tag}`);
+      }
+    }
+    assert.ok(
+      item.observerPeerId === 'qq:10086' || item.observerPeerId === 'onebot',
+      `observerPeerId 不得为标记昵称: ${item.observerPeerId}`,
+    );
+
+    // Dreamer 反思卡（含主人归属的 onebot 记忆）同样不得含标记
+    const dream = runDreamerConsolidation(db, sb.botDir, NOW + 5000);
+    assert.equal(dream.reflectionCreated, true, '有主人记忆时应生成反思卡');
+    const reflections = db.listTimeline(20, 'keepsake-dreamer').filter((m) => m.kind === 'reflection');
+    assert.equal(reflections.length, 1);
+    const refl = reflections[0];
+    for (const field of ['summary', 'rawQuote']) {
+      for (const token of markers) {
+        assert.ok(
+          !refl[field].toLowerCase().includes(token.toLowerCase()),
+          `reflection.${field} 残留标记 ${token}: ${refl[field]}`,
+        );
+      }
+    }
+
+    // 全文索引检索 PIN / console：与现有测试一致的 hybridRecall 方式，对这条记忆零命中
+    // （反思卡也含该记忆原文，一并断言不得命中）
+    const leakIds = new Set([item.id, refl.id]);
+    for (const q of ['PIN', 'console']) {
+      const hits = db.hybridRecall(q, { includeExternal: true, nowMs: NOW + 5000, limit: 20 });
+      assert.ok(
+        !hits.some((h) => leakIds.has(h.item.id)),
+        `全文索引检索 ${q} 命中了标记记忆或其反思卡: ${hits.map((h) => h.item.summary).join(' | ')}`,
+      );
+    }
+    db.close();
+  } finally {
+    sb.cleanup();
+  }
+});

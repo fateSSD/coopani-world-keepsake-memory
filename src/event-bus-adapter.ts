@@ -92,10 +92,16 @@ export function parseOneBotSpeaker(ev: EventEnvelope): OneBotSpeaker {
   const groupIdRaw = normalizeId(raw.group_id);
   const groupId = /^\d+$/.test(groupIdRaw) ? groupIdRaw : '';
   const isSelf = meta.self === true || meta.isSelf === true;
-  const rawText = String(ev.text ?? '');
-  const bracketName = rawText.trim().match(/^\[([^\[\]]{1,24})\]\s*/);
-  const headerName = bracketName ? normalizeId(bracketName[1]) : stripDialogueHeader(rawText).speaker;
-  const displayName = normalizeId(sender.card) || normalizeId(sender.nickname) || headerName;
+  // 先清洗 console/PIN 合成标记，再抽正文抬头，绝不让标记碎片当昵称回流
+  const cleanText = stripConsolePinMarkers(String(ev.text ?? ''));
+  const bracketName = cleanText.trim().match(/^\[([^\[\]]{1,24})\]\s*/);
+  const headerName = bracketName ? normalizeId(bracketName[1]) : stripDialogueHeader(cleanText).speaker;
+  const displayNameRaw = normalizeId(sender.card) || normalizeId(sender.nickname) || headerName;
+  // 防御：标记型昵称（空串、含 '|'、以 'PIN:' 开头）一律丢弃，退回 qqId 兜底
+  const displayName =
+    displayNameRaw && !displayNameRaw.includes('|') && !/^PIN:/i.test(displayNameRaw)
+      ? displayNameRaw
+      : qqId;
   return { qqId, displayName, groupId, isSelf };
 }
 
