@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.0 - 2026-12-14
+
+- Added `ownerQqIds` hot-updatable owner configuration (EN/ZH schema) and an explicit OneBot speaker-attribution model: `parseOneBotSpeaker` resolves group/QQ/nickname/self markers into self/owner/friend tiers (legacy configs missing `onebot` are forced to `external`), daily OneBot quota is bucketed per group at 20 messages, and core attribution tags are de-duplicated with a cap of 10.
+- Hardened Dreamer consolidation against external-source pollution: reflection cards and graph edges now exclude `external`, and legacy OneBot records mislabeled as `self` within 24h before the upgrade are filtered out.
+
 ## 0.1.3 - 2026-12-07
 
 - Added zero-token-overhead memory export & incremental import across WebUI (`exportMemories` / `importMemories`, `src/transfer.ts`, `web/panel-0.1.3.{js,css}`): supports full `keepsake-json` backup (memories + links + commitments + pins/bitemporal/cold-archive metadata), readable Markdown export, dry-run preview, auto-detection of JSON arrays / JSONL / Markdown / plain-text lists, strict 13-rule pre-truncation privacy guard, idempotent deduplication, and full dark-mode variable styling.
