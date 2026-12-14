@@ -26,6 +26,8 @@ export interface KeepsakeConfigSection extends WorldSection {
   externalTrustSources: string;
   /** 逗号分隔：已有专属低噪文件适配器的来源，跳过通用事件总线防重复。 */
   eventBusIgnoreSources: string;
+  /** 逗号分隔：主人 QQ 号；OneBot 发言人命中时归为 user 信任级（热更新）。 */
+  ownerQqIds: string;
 }
 
 export const KEEPSAKE_DEFAULTS = (): KeepsakeConfigSection => ({
@@ -39,8 +41,9 @@ export const KEEPSAKE_DEFAULTS = (): KeepsakeConfigSection => ({
   embeddingEndpoint: '',
   embeddingModel: 'text-embedding-3-small',
   ingestEventBus: true,
-  externalTrustSources: 'parlor,qq,x,agent-bridge,discord,telegram,browser,web',
+  externalTrustSources: 'parlor,qq,onebot,x,agent-bridge,discord,telegram,browser,web',
   eventBusIgnoreSources: 'life,journey,music,pz,hearthstone,agent-bridge,duo',
+  ownerQqIds: '',
 });
 
 export function keepsakeConfigGroups(language?: string): ConfigGroup[] {
@@ -147,6 +150,14 @@ export function keepsakeConfigGroups(language?: string): ConfigGroup[] {
             description: isZh
               ? '逗号分隔的扩展 ID；这些来源已有更精细的只读文件适配器，跳过事件总线以免重复刷屏。'
               : 'Comma-separated source IDs already handled by dedicated read-only file adapters.',
+            'x-hot': true,
+          },
+          [`worlds.${KEEPSAKE_WORLD_ID}.ownerQqIds`]: {
+            type: 'string',
+            title: isZh ? '主人 QQ 号（OneBot）' : 'Owner QQ IDs (OneBot)',
+            description: isZh
+              ? '逗号分隔的 QQ 号；OneBot 群友发言命中时归为 user 信任级，未命中的群友一律 external，自身发言归为 self。'
+              : 'Comma-separated QQ IDs. OneBot speakers matching these IDs are trusted as user; all other non-self speakers stay external.',
             'x-hot': true,
           },
         },

@@ -312,6 +312,7 @@ export class KeepsakeWorld implements World {
           const eb = ingestFromEventStore(db, this.host.store, {
             externalTrustSources: this.cfg.externalTrustSources,
             eventBusIgnoreSources: this.cfg.eventBusIgnoreSources,
+            ownerQqIds: this.cfg.ownerQqIds,
             nowMs,
           });
           ingest.inserted += eb.inserted;

@@ -55,12 +55,13 @@ export function runDreamerConsolidation(
   let personaSuggestionsAdded = 0;
   let reflectionCreated = false;
 
-  // 1. 构建跨扩展 Zettelkasten 关联边
+  // 1. 构建跨扩展 Zettelkasten 关联边（external 不参与，防止外部杂讯经图谱边反向拉进召回上下文）
   const activeOnly = recent.filter((m) => m.reviewStatus === 'active');
-  for (let i = 0; i < activeOnly.length; i++) {
-    for (let j = i + 1; j < activeOnly.length; j++) {
-      const a = activeOnly[i];
-      const b = activeOnly[j];
+  const activeTrusted = activeOnly.filter((m) => m.trustTier !== 'external');
+  for (let i = 0; i < activeTrusted.length; i++) {
+    for (let j = i + 1; j < activeTrusted.length; j++) {
+      const a = activeTrusted[i];
+      const b = activeTrusted[j];
       if (a.sourceWorld === b.sourceWorld) continue;
 
       const cityA = extractCityTag(a);
@@ -78,7 +79,14 @@ export function runDreamerConsolidation(
   }
 
   // 2. 过去 24 小时反思卡（按日去重，解决凌晨 2 点汇总时当日为空的盲区）
-  const recent24hItems = activeOnly.filter((m) => m.recordedAtMs >= cutoff24h && m.kind !== 'reflection');
+  // 只汇总 self/user 记忆；并过滤升级前 24h 内遗留的旧 onebot 错标记录（observerPeerId='onebot'），
+  // 不修改历史库也能防止升级窗口内旧群友消息渗进 trustTier='self' 的反思卡。
+  const recent24hItems = activeTrusted.filter(
+    (m) =>
+      m.recordedAtMs >= cutoff24h &&
+      m.kind !== 'reflection' &&
+      !(m.sourceWorld === 'onebot' && m.observerPeerId === 'onebot'),
+  );
   if (recent24hItems.length > 0) {
     const worlds = [...new Set(recent24hItems.map((m) => m.sourceWorld))];
     const highlights = recent24hItems

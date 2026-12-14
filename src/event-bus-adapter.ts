@@ -65,6 +65,40 @@ export function stripDialogueHeader(text: string): { speaker: string; body: stri
   return { speaker: '', body: rest.trim() };
 }
 
+export interface OneBotSpeaker {
+  qqId: string;
+  displayName: string;
+  groupId: string;
+  isSelf: boolean;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
+}
+
+function normalizeId(value: unknown): string {
+  return String(value ?? '').trim();
+}
+
+/** 纯函数：解析 OneBot 信封的发言人/群/自身标记；仅对 src === 'onebot' 使用。 */
+export function parseOneBotSpeaker(ev: EventEnvelope): OneBotSpeaker {
+  const meta = asRecord((ev as { meta?: unknown }).meta);
+  const raw = asRecord(meta.raw);
+  const sender = asRecord(raw.sender);
+  const qqId =
+    normalizeId((ev as { senderKey?: unknown }).senderKey) ||
+    normalizeId(raw.user_id) ||
+    normalizeId(sender.user_id);
+  const groupIdRaw = normalizeId(raw.group_id);
+  const groupId = /^\d+$/.test(groupIdRaw) ? groupIdRaw : '';
+  const isSelf = meta.self === true || meta.isSelf === true;
+  const rawText = String(ev.text ?? '');
+  const bracketName = rawText.trim().match(/^\[([^\[\]]{1,24})\]\s*/);
+  const headerName = bracketName ? normalizeId(bracketName[1]) : stripDialogueHeader(rawText).speaker;
+  const displayName = normalizeId(sender.card) || normalizeId(sender.nickname) || headerName;
+  return { qqId, displayName, groupId, isSelf };
+}
+
 function isNoisyEvent(ev: EventEnvelope): boolean {
   if (!ev || typeof ev.cursor !== 'number') return true;
   if (ev.contextDelivery === 'archive-only') return true;
@@ -118,6 +152,7 @@ export function ingestFromEventStore(
   opts: {
     externalTrustSources?: string;
     eventBusIgnoreSources?: string;
+    ownerQqIds?: string;
     nowMs?: number;
     bootstrapLookback?: number;
   } = {},
@@ -126,8 +161,9 @@ export function ingestFromEventStore(
   const res: EventBusIngestResult = { inserted: 0, skipped: 0, blockedPrivacy: 0, sourcesSeen: [] };
   const externalSet = parseCsvSet(
     opts.externalTrustSources,
-    'parlor,qq,x,agent-bridge,discord,telegram,browser,web',
+    'parlor,qq,onebot,x,agent-bridge,discord,telegram,browser,web',
   );
+  const ownerQqSet = parseCsvSet(opts.ownerQqIds, '');
   const ignoreSet = parseCsvSet(
     opts.eventBusIgnoreSources,
     'life,journey,music,pz,hearthstone,agent-bridge,duo',
@@ -183,7 +219,11 @@ export function ingestFromEventStore(
     }
 
     const bucket = isDialogue ? 'dialogue' : src;
-    const capKey = `eb-day:${today}:${bucket}`;
+    const isOneBot = src === 'onebot';
+    const speaker = isOneBot ? parseOneBotSpeaker(ev) : null;
+    // onebot 按群（含私聊）分桶，其他来源维持原桶；每群/私聊各享独立 DAILY_CAP_PER_SOURCE
+    const capBucket = isOneBot ? (speaker!.groupId ? `onebot:${speaker!.groupId}` : 'onebot:dm') : bucket;
+    const capKey = `eb-day:${today}:${capBucket}`;
     const usedToday = Number(db.getCursor(capKey) || '0');
     if (usedToday >= DAILY_CAP_PER_SOURCE) {
       res.skipped += 1;
@@ -192,13 +232,54 @@ export function ingestFromEventStore(
 
     const parsedTs = ev.ts ? Date.parse(ev.ts) : NaN;
     const evMs = Math.floor(Number.isFinite(parsedTs) ? parsedTs : nowMs);
-    const isExternal = !isDialogue && externalSet.has(src);
-    const trustTier: TrustTier = isDialogue ? 'user' : isExternal ? 'external' : 'self';
     const rawText = stripConsolePinMarkers(String(ev.text || '')).trim();
     const dlg = isDialogue ? stripDialogueHeader(rawText) : null;
-    const prefix = isDialogue ? (dlg?.speaker ? `主对话（${dlg.speaker}）：` : '主对话：') : `[${src}] `;
-    const summaryText = isDialogue ? (dlg?.body || rawText) : rawText;
-    const tags = [bucket, ...(Array.isArray(ev.tags) ? ev.tags.map(String) : [])].slice(0, 8);
+
+    let trustTier: TrustTier;
+    let observerPeerId: string;
+    let subjectPeerId: string;
+    let prefix: string;
+    let summaryText: string;
+    let tags: string[];
+
+    if (isOneBot) {
+      const { qqId, displayName, groupId, isSelf } = speaker!;
+      // 硬防线：不依赖 externalSet.has('onebot')，老用户 config.json 漏配 onebot 也按三档强制归属
+      if (isSelf) {
+        trustTier = 'self';
+        observerPeerId = 'self';
+        subjectPeerId = 'self';
+      } else if (qqId && ownerQqSet.has(qqId.toLowerCase())) {
+        trustTier = 'user';
+        observerPeerId = qqId ? `qq:${qqId}` : 'user';
+        subjectPeerId = 'user';
+      } else {
+        trustTier = 'external';
+        observerPeerId = qqId ? `qq:${qqId}` : (displayName ? `qq-name:${displayName}` : 'onebot');
+        subjectPeerId = observerPeerId;
+      }
+      prefix = groupId
+        ? `[群${groupId}·${displayName || qqId || '群友'}] `
+        : `[QQ·${displayName || qqId || '联系人'}] `;
+      summaryText = rawText;
+      const evTags = Array.isArray(ev.tags) ? ev.tags.map(String) : [];
+      tags = [
+        'onebot',
+        ...(groupId ? [`group:${groupId}`] : []),
+        ...(qqId ? [`qq:${qqId}`] : []),
+        ...(displayName ? [`speaker:${displayName}`] : []),
+        ...evTags,
+      ].filter((t, i, arr) => arr.indexOf(t) === i).slice(0, 10);
+    } else {
+      const isExternal = !isDialogue && externalSet.has(src);
+      trustTier = isDialogue ? 'user' : isExternal ? 'external' : 'self';
+      observerPeerId = isDialogue ? 'user' : src;
+      subjectPeerId = 'user';
+      prefix = isDialogue ? (dlg?.speaker ? `主对话（${dlg.speaker}）：` : '主对话：') : `[${src}] `;
+      summaryText = isDialogue ? (dlg?.body || rawText) : rawText;
+      tags = [bucket, ...(Array.isArray(ev.tags) ? ev.tags.map(String) : [])].slice(0, 8);
+    }
+
     const evRunRaw = typeof (ev as { run?: unknown }).run === 'string' ? (ev as { run?: string }).run!.trim() : '';
     const evHash = createHash('sha1')
       .update(`${ev.ts || ''}:${src}:${ev.type || ''}:${rawText}`)
@@ -209,8 +290,8 @@ export function ingestFromEventStore(
       kind: 'episodic',
       sourceWorld: bucket,
       trustTier,
-      observerPeerId: isDialogue ? 'user' : src,
-      subjectPeerId: 'user',
+      observerPeerId,
+      subjectPeerId,
       recordedAtMs: evMs,
       summary: normalizeSummary(summaryText, prefix),
       rawQuote: rawText.slice(0, 550),
@@ -266,7 +347,7 @@ export function ingestOpenJsonlInbox(
   const today = localDateKey(nowMs);
   const externalSet = parseCsvSet(
     opts.externalTrustSources,
-    'parlor,qq,x,agent-bridge,discord,telegram,browser,web',
+    'parlor,qq,onebot,x,agent-bridge,discord,telegram,browser,web',
   );
   const seen = new Set<string>();
 
